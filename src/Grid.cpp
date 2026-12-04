@@ -1,8 +1,79 @@
 #include<mpm/Grid.h>
 #include<array>
 #include <stdexcept>
+#include<cmath>
 
 namespace MPM {
+    namespace {
+        void ProjectContact(GridNodeProperty& a, GridNodeProperty& b, double massTol, double gradTol, double normalTol, double dvt, bool updateForce)
+            {
+                if (a.Mg <= massTol || b.Mg <= massTol) {
+                    return;
+            }
+
+            const double gradA = std::hypot(a.GradMg[0], a.GradMg[1], a.GradMg[2]);
+            const double gradB = std::hypot(b.GradMg[0], b.GradMg[1], b.GradMg[2]);
+            if (gradA <= gradTol || gradB <= gradTol) {
+                return;
+            }
+
+            std::array<double, 3> normal{};
+            for (int k = 0; k < 3; ++k) {
+                normal[k] = a.GradMg[k] / gradA - b.GradMg[k] / gradB;
+            }
+
+            const double length = std::hypot(normal[0], normal[1], normal[2]);
+            if (length <= normalTol) {
+                return;
+            }
+
+            // P 为现有 Fix 所定义的自由方向投影。
+            // 固定方向的试探速度已由 ApplyBoundaryConditions 清零。
+            std::array<double, 3> freeNormal{};
+            double closingSpeed = 0.0;
+            double freeNormalSquared = 0.0;
+            for (int k = 0; k < 3; ++k) {
+                normal[k] /= length;
+                if (!a.Fix[k]) {
+                    freeNormal[k] = normal[k];
+                    closingSpeed += normal[k] * (a.PXg[k] / a.Mg - b.PXg[k] / b.Mg);
+                    freeNormalSquared += normal[k] * normal[k];
+                }
+            }
+
+            if (closingSpeed <= 0.0 || freeNormalSquared <= normalTol * normalTol) {
+                return;
+            }
+
+            // 在自由节点上，freeNormal == normal，且 freeNormalSquared == 1。
+            // 在受约束节点上，按 |P*n|² 修正冲量幅值，使法向相对速度归零。
+            const double smallMass = std::fmin(a.Mg, b.Mg);
+            const double largeMass = std::fmax(a.Mg, b.Mg);
+            const double reducedMass = smallMass / (1.0 + smallMass / largeMass);
+            const double impulseScale = -reducedMass * closingSpeed / freeNormalSquared;
+
+            for (int k = 0; k < 3; ++k) {
+                const double impulse = impulseScale * freeNormal[k];
+                a.PXg[k] += impulse;
+                b.PXg[k] -= impulse;
+
+                // 首次投影后，原有 FLIP 更新会通过 FXg * dvt 传递该冲量。
+                if (updateForce) {
+                    const double contactForce = impulse / dvt;
+                    a.FXg[k] += contactForce;
+                    b.FXg[k] -= contactForce;
+                }
+            }   
+        }
+
+}
+
+
+
+
+
+
+
     void Grid::SetGridData() {
         if (DCell == 0.0) {
             throw std::invalid_argument("*** Error *** DCell must be defined !");
@@ -112,16 +183,73 @@ namespace MPM {
     }
 
     
+    void Grid::MapBodyMomentum(const std::vector<Particle>& particles,
+                               const std::vector<Body>& bodies, bool mapMass) {
+        if (bodies.size() != BodyNodes.size()) {
+            throw std::invalid_argument("Contact P2G requires exactly two bodies");
+        }
+
+        for (std::size_t bodyId = 0; bodyId < BodyNodes.size(); ++bodyId) {
+            auto& nodes = BodyNodes[bodyId];
+            const auto& body = bodies[bodyId];
+            if (mapMass) {
+                nodes.assign(Nodes.size(), GridNodeProperty{});
+                for (std::size_t i = 0; i < nodes.size(); ++i) {
+                    nodes[i].Fix = Nodes[i].Fix;
+                }
+            } else {
+                // MUSL reuses the mass and gradient from the initial P2G.
+                for (auto& node : nodes) {
+                    node.PXg = {};
+                }
+            }
+
+            for (int p = body.par_begin; p < body.par_end; ++p) {
+                const auto& pt = particles[p];
+                const int cellId = FindCell(pt.Xp);
+                if (cellId < 0) continue;
+
+                const auto& cell = Cells[cellId];
+                std::array<double, 3> local{};
+                for (int k = 0; k < 3; ++k) {
+                    local[k] = (pt.Xp[k] - cell.Cxg[k]) * iJacobi;
+                }
+                NShape(local, mapMass ? 2 : 0);
+
+                for (int i = 0; i < 8; ++i) {
+                    auto& node = nodes[cell.Nodeid[i]];
+                    const double mass = pt.mass * SHP[i];
+                    for (int k = 0; k < 3; ++k) {
+                        node.PXg[k] += mass * pt.VXp[k];
+                    }
+                    if (mapMass) {
+                        node.Mg += mass;
+                        for (int k = 0; k < 3; ++k) {
+                            node.GradMg[k] += pt.mass * dNdX[i][k];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     void Grid::GridMomentumInitial(const std::vector<Particle>& particles) {
        MapParticleMomentum(particles,true);
     }
 
     void Grid::GridMomentumUpdate(const std::vector<Particle>& particles, const std::vector<Body>& bodies) {
-        for(int i = 0; i < Nodes.size(); ++i) {
-            Nodes[i].FXg = {};
-        }
+        GridMomentumUpdate(particles, bodies, false);
+    }
 
-        for(const auto& body : bodies) {
+    void Grid::GridMomentumUpdate(const std::vector<Particle>& particles,
+                                  const std::vector<Body>& bodies, bool useBodyNodes) {
+        for (auto& node : Nodes) node.FXg = {};
+        for (std::size_t bodyId = 0; bodyId < bodies.size(); ++bodyId) {
+            const auto& body = bodies[bodyId];
+            auto& nodes = useBodyNodes ? BodyNodes[bodyId] : Nodes;
+            if (useBodyNodes) {
+                for (auto& node : nodes) node.FXg = {};
+            }
             for(int k = body.par_begin; k < body.par_end; ++k) { 
                 auto& pt = particles[k];
                 int Cellid = FindCell(pt.Xp);
@@ -142,7 +270,7 @@ namespace MPM {
                 const double sxy = pt.sd[5];
 
                 for(int i = 0; i < 8; ++i) {
-                    auto& node = Nodes[cell.Nodeid[i]];
+                    auto& node = nodes[cell.Nodeid[i]];
                     std::array<double, 3> f_int;
 
                     f_int[0] = -(sxx * dNdX[i][0] + sxy * dNdX[i][1] + sxz * dNdX[i][2]) * pt.VOL;
@@ -155,8 +283,8 @@ namespace MPM {
         }
     }
 
-    void Grid::ApplyBoundaryConditions() {
-        for(auto& node : Nodes) {
+    void Grid::ApplyBoundaryConditions(std::vector<GridNodeProperty>& nodes) {
+        for(auto& node : nodes) {
             for(int i = 0; i < 3; ++ i) {
                 if(node.Fix[i]) {
                     node.FXg[i] = 0;
@@ -167,51 +295,66 @@ namespace MPM {
     }
 
     void Grid::IntegrateMomentum(double dvt) {
-        for(auto& node : Nodes) {
+        IntegrateMomentum(Nodes, dvt);
+    }
+
+    void Grid::IntegrateMomentum(std::vector<GridNodeProperty>& nodes, double dvt) {
+        for(auto& node : nodes) {
             for(int i = 0; i < 3; ++i) {
                 node.PXg[i] += node.FXg[i] * dvt;
             }
         }
 
-        ApplyBoundaryConditions();
+        ApplyBoundaryConditions(nodes);
     }        
 
-    void Grid::ParticlePositionUpdate(std::vector<Particle>& particles,double dt,double dvt) {
-        for(auto& pt : particles) {
-            pt.Xx = pt.Xp;
+    void Grid::ParticlePositionUpdate(std::vector<Particle>& particles, double dt, double dvt) {
+        for (auto& pt : particles) {
+            ParticlePositionUpdate(pt, Nodes, dt, dvt);
+        }
+    }
 
-            int Cellid = FindCell(pt.Xp);
-            if(Cellid < 0) continue;
-            auto& cell = Cells[Cellid];
-            
-            std::array<double, 3> xx{};
-            for(int i = 0; i < 3; ++i) xx[i] = (pt.Xp[i] - cell.Cxg[i]) *iJacobi;
+    void Grid::ParticlePositionUpdate(Particle& pt, const std::vector<GridNodeProperty>& nodes,
+                                      double dt, double dvt) {
+        pt.Xx = pt.Xp;
 
-            NShape(xx,0);
+        int Cellid = FindCell(pt.Xp);
+        if(Cellid < 0) return;
+        auto& cell = Cells[Cellid];
+        
+        std::array<double, 3> xx{};
+        for(int i = 0; i < 3; ++i) xx[i] = (pt.Xp[i] - cell.Cxg[i]) *iJacobi;
 
-            std::array<double, 3> vx{};
-            std::array<double, 3> ax{};
+        NShape(xx,0);
 
-            for(int i = 0; i < 8; ++i) {
-                const auto& node = Nodes[cell.Nodeid[i]];
-                if(node.Mg <= 0) continue;
+        std::array<double, 3> vx{};
+        std::array<double, 3> ax{};
 
-                for(int j = 0; j < 3; ++j) {
-                    vx[j] += SHP[i] * (node.PXg[j] / node.Mg);
-                    ax[j] += SHP[i] * (node.FXg[j] / node.Mg); 
-                }
-            }
+        for(int i = 0; i < 8; ++i) {
+            const auto& node = nodes[cell.Nodeid[i]];
+            if(node.Mg <= 0) continue;
 
-            for(int i = 0; i < 3; ++i) {
-                pt.Xx[i] = pt.Xp[i] + vx[i] * dt;
-                pt.VXp[i] += ax[i] * dvt;
+            for(int j = 0; j < 3; ++j) {
+                vx[j] += SHP[i] * (node.PXg[j] / node.Mg);
+                ax[j] += SHP[i] * (node.FXg[j] / node.Mg); 
             }
         }
 
+        for(int i = 0; i < 3; ++i) {
+            pt.Xx[i] = pt.Xp[i] + vx[i] * dt;
+            pt.VXp[i] += ax[i] * dvt;
+        }
     }
 
     void Grid::ParticleStressUpdate(std::vector<Particle>& particles, const std::vector<Body>& bodies, const std::vector<Material>& materials, double dt) {
-        for(const auto& body : bodies) {
+        ParticleStressUpdate(particles, bodies, materials, dt, false);
+    }
+
+    void Grid::ParticleStressUpdate(std::vector<Particle>& particles, const std::vector<Body>& bodies,
+                                    const std::vector<Material>& materials, double dt, bool useBodyNodes) {
+        for (std::size_t bodyId = 0; bodyId < bodies.size(); ++bodyId) {
+            const auto& body = bodies[bodyId];
+            const auto& nodes = useBodyNodes ? BodyNodes[bodyId] : Nodes;
             for(int k = body.par_begin; k < body.par_end; ++k) {
                 auto& pt = particles[k];
                 int Cellid = FindCell(pt.Xp);
@@ -227,7 +370,7 @@ namespace MPM {
                 std::array<double, 3> vort{};
 
                 for(int i = 0; i < 8; ++i) {
-                    const auto& node = Nodes[cell.Nodeid[i]];
+                    const auto& node = nodes[cell.Nodeid[i]];
                     if(node.Mg <= 0) continue;
 
                     std::array<double, 3> vx{};
@@ -282,16 +425,62 @@ namespace MPM {
 
     void Grid::GridMomentumMUSL(const std::vector<Particle>& particles) {
         MapParticleMomentum(particles, false);
-        ApplyBoundaryConditions();
+        ApplyBoundaryConditions(Nodes);
+    }
+
+    void Grid::ApplyBodyContact(double dvt, bool updateForce) {
+        constexpr double relativeTolerance = 1.0e-12;
+        auto& nodesA = BodyNodes[0];
+        auto& nodesB = BodyNodes[1];
+        for (std::size_t i = 0; i < nodesA.size(); ++i) {
+            auto& a = nodesA[i];
+            auto& b = nodesB[i];
+            const double massTol = relativeTolerance * std::fmax(a.Mg, b.Mg);
+            const double gradTol = massTol / DCell;
+            ProjectContact(a, b, massTol, gradTol, relativeTolerance, dvt, updateForce);
+        }
     }
 
     void Grid::AdvanceStep(std::vector<Particle>& particles, const std::vector<Body>& bodies, const std::vector<Material>& materials, double dt, double predt, int istep, StressUpdate method){
-        GridMomentumInitial(particles);
         double dvt = dt * 0.5;
         if(istep > 1) dvt = (dt + predt) * 0.5;
 
+        if (bodies.size() == BodyNodes.size()) {
+            MapBodyMomentum(particles, bodies, true);
+            if (method == StressUpdate::USF) {
+                for (auto& nodes : BodyNodes) ApplyBoundaryConditions(nodes);
+                ParticleStressUpdate(particles, bodies, materials, dt, true);
+            }
+
+            GridMomentumUpdate(particles, bodies, true);
+            for (auto& nodes : BodyNodes) IntegrateMomentum(nodes, dvt);
+            ApplyBodyContact(dvt, true);
+
+            for (auto& pt : particles) pt.Xx = pt.Xp;
+            for (std::size_t bodyId = 0; bodyId < bodies.size(); ++bodyId) {
+                const auto& body = bodies[bodyId];
+                for (int p = body.par_begin; p < body.par_end; ++p) {
+                    ParticlePositionUpdate(particles[p], BodyNodes[bodyId], dt, dvt);
+                }
+            }
+
+            if (method == StressUpdate::MUSL) {
+                MapBodyMomentum(particles, bodies, false);
+                for (auto& nodes : BodyNodes) ApplyBoundaryConditions(nodes);
+                // This remap supplies the stress update, after the particle FLIP update.
+                ApplyBodyContact(dvt, false);
+            }
+            if (method == StressUpdate::USL || method == StressUpdate::MUSL) {
+                ParticleStressUpdate(particles, bodies, materials, dt, true);
+            }
+            for (auto& pt : particles) pt.Xp = pt.Xx;
+            return;
+        }
+
+        GridMomentumInitial(particles);
+
         if(method == StressUpdate::USF) {
-            ApplyBoundaryConditions();
+            ApplyBoundaryConditions(Nodes);
             ParticleStressUpdate(particles, bodies, materials, dt);
         }
 
@@ -302,7 +491,7 @@ namespace MPM {
         if(method == StressUpdate::MUSL) GridMomentumMUSL(particles);
 
         if(method == StressUpdate::USL || method == StressUpdate::MUSL) {
-            ApplyBoundaryConditions();
+            ApplyBoundaryConditions(Nodes);
             ParticleStressUpdate(particles, bodies, materials, dt);
         }
 

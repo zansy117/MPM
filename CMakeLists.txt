@@ -9,6 +9,7 @@ add_executable(mpm
     main.cpp
     src/Grid.cpp
     src/Material.cpp
+    src/Solver.cpp
 )
 target_include_directories(mpm PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 

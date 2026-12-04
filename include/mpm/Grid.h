@@ -17,6 +17,7 @@ namespace MPM {
         std::array<double, 3> PXg{};
         std::array<double, 3> FXg{};
         std::array<bool, 3> Fix{};
+        std::array<double, 3> GradMg{};
     };
 
 
@@ -69,13 +70,28 @@ namespace MPM {
 
             std::vector<GridNodeProperty> Nodes;
 
+            std::array<std::vector<GridNodeProperty>, 2> BodyNodes;
+
+            void MapBodyMomentum(const std::vector<Particle>& particles,
+                                 const std::vector<Body>& bodies, bool mapMass);
+
             void SetGridData();
 
             int FindCell(const std::array<double, 3>& Xp) const;
 
             void SetFixedNodes(const std::array<int, 6>& FixS);
 
-            void ApplyBoundaryConditions();
+            static void ApplyBoundaryConditions(std::vector<GridNodeProperty>& nodes);
+            static void IntegrateMomentum(std::vector<GridNodeProperty>& nodes, double dvt);
+            void GridMomentumUpdate(const std::vector<Particle>& particles,
+                                    const std::vector<Body>& bodies, bool useBodyNodes);
+            void ParticlePositionUpdate(Particle& pt, const std::vector<GridNodeProperty>& nodes,
+                                        double dt, double dvt);
+            void ParticleStressUpdate(std::vector<Particle>& particles,
+                                      const std::vector<Body>& bodies,
+                                      const std::vector<Material>& materials,
+                                      double dt, bool useBodyNodes);
+            void ApplyBodyContact(double dvt, bool updateForce);
             
             void GridMomentumMUSL(const std::vector<Particle>& particles);
 
